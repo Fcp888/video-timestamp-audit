@@ -4,26 +4,67 @@ from __future__ import annotations
 
 from html import escape
 
+_EDITOR_NOTES = (
+    ("vfr_detected", "Variable frame rate (VFR) can cause audio drift and choppy scrubbing in Premiere Pro / DaVinci Resolve."),
+    ("interval_spikes", "Frame-gap spikes usually mean dropped or stalled frames (common in OBS, game, or phone screen recordings)."),
+    ("duplicate_pts", "Duplicate or non-increasing timestamps can confuse frame-accurate cuts and slow down editing timelines."),
+    ("missing_pts", "Missing PTS timestamps forced fallback to DTS (or skipped packets); double-check playback around cuts."),
+    ("av_duration_delta", "Container audio/video durations differ by >100 ms; verify lip sync in your editor before exporting."),
+)
+
+
+def _av_summary(r: dict) -> str:
+    if r["av_offset"]:
+        av = r["av_offset"]
+        return f"start {av['start_delta_ms']:+.1f} ms · duration {av['duration_delta_ms']:+.1f} ms ({av['note']})"
+    if r.get("has_audio"):
+        return "Audio stream present; container start_time/duration unavailable."
+    return "No audio stream detected."
+
+
+def _next_steps(results: list[dict]) -> str:
+    codes = {f["code"] for r in results for f in r["findings"]}
+    if not codes:
+        return (
+            "NEXT STEPS\n"
+            f"  Safe to edit directly: all {len(results)} clip(s) have uniform presentation timestamps "
+            "and no interval spikes or major container drift."
+        )
+
+    lines = ["NEXT STEPS"]
+    for code, explanation in _EDITOR_NOTES:
+        if code in codes:
+            lines.append(f"  - {explanation}")
+
+    commands = [r for r in results if r.get("suggested_cfr_command")]
+    if commands:
+        note = commands[0]["suggested_cfr_note"]
+        lines.append(
+            f"  - Suggested CFR conversion (creates a new _cfr.mp4 copy; original stays untouched) · {note}"
+        )
+        for r in commands:
+            lines.append(f"    {r['suggested_cfr_command']}")
+        lines.append("    Need ffmpeg? Windows: winget install Gyan.FFmpeg | macOS: brew install ffmpeg | Ubuntu: sudo apt install ffmpeg")
+    return "\n".join(lines)
+
 
 def terminal(results: list[dict]) -> str:
-    lines: list[str] = []
+    blocks: list[str] = []
     for r in results:
-        lines.append(
-            f"VIDEO TIMESTAMP AUDIT   {r['source']}\n"
-            f"  Stream : {r['codec']} {r['width']}x{r['height']} · r_fps={r['r_frame_rate']} avg_fps={r['avg_frame_rate']} · median={r['median_fps']} fps\n"
-            f"  Cadence: {r['cadence']} ({r['variable_pct']:.1f}% >5% deviation) · packets={r['packet_count']} · B-frame reorders={r['decode_reorders_bframes']}\n"
-            f"  Deltas : min={r['min_interval_ms']:.2f} ms · median={r['median_interval_ms']:.2f} ms · max={r['max_interval_ms']:.2f} ms"
-        )
-        if r["av_offset"]:
-            av = r["av_offset"]
-            lines.append(f"  A/V    : start={av['start_delta_ms']:+.1f} ms · duration={av['duration_delta_ms']:+.1f} ms ({av['note']})")
+        lines = [
+            f"VIDEO TIMESTAMP AUDIT   {r['source']}",
+            f"  Stream : {r['codec']} {r['width']}x{r['height']} · r_fps={r['r_frame_rate']} avg_fps={r['avg_frame_rate']} · median={r['median_fps']} fps",
+            f"  Cadence: {r['cadence']} ({r['variable_pct']:.1f}% >5% deviation) · packets={r['packet_count']} · B-frame reorders={r['decode_reorders_bframes']}",
+            f"  Deltas : min={r['min_interval_ms']:.2f} ms · median={r['median_interval_ms']:.2f} ms · max={r['max_interval_ms']:.2f} ms",
+            f"  A/V    : {_av_summary(r)}",
+        ]
         for f in r["findings"]:
             lines.append(f"  [{f['level']}] {f['code']}: {f['detail']}")
-        if r.get("suggested_cfr_command"):
-            lines.append(f"  Suggested CFR conversion · {r['suggested_cfr_note']}\n{r['suggested_cfr_command']}")
         if not r["findings"]:
             lines.append("  [PASS] Uniform presentation timestamps; no interval spikes or track mismatch.")
-    return "\n\n".join(lines)
+        blocks.append("\n".join(lines))
+    blocks.append(_next_steps(results))
+    return "\n\n".join(blocks)
 
 
 def _svg_chart(r: dict) -> str:
@@ -84,16 +125,6 @@ def html_report(results: list[dict]) -> str:
             if gap_rows
             else '<p class="ok-line">No interval spikes above threshold.</p>'
         )
-        av_html = (
-            f'<p class="muted">A/V offset: start {r["av_offset"]["start_delta_ms"]:+.1f} ms · '
-            f'duration {r["av_offset"]["duration_delta_ms"]:+.1f} ms — {e(r["av_offset"]["note"])}</p>'
-            if r["av_offset"]
-            else (
-                '<p class="muted">Audio stream present; container start_time/duration unavailable.</p>'
-                if r.get("has_audio")
-                else '<p class="muted">No audio stream detected.</p>'
-            )
-        )
         suggestion = ""
         if r.get("suggested_cfr_command"):
             suggestion = (
@@ -107,7 +138,7 @@ def html_report(results: list[dict]) -> str:
             f'<p class="muted">{e(r["codec"])} · {r["width"]}×{r["height"]} · declared {e(r["r_frame_rate"])} · '
             f'median {r["median_fps"]} fps ({r["median_interval_ms"]:.2f} ms) · max {r["max_interval_ms"]:.2f} ms · '
             f'B-frame decode reorders ignored: {r["decode_reorders_bframes"]}</p>'
-            f'{_svg_chart(r)}{av_html}{gaps_html}{suggestion}'
+            f'{_svg_chart(r)}<p class="muted">A/V offset: {e(_av_summary(r))}</p>{gaps_html}{suggestion}'
             f'</section>'
         )
     return f"""<!doctype html>

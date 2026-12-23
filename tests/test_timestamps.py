@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import csv
 from html import escape
 import io
@@ -18,6 +18,7 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from video_timestamp_audit import __version__
 from video_timestamp_audit.cli import main
 from video_timestamp_audit.probe import analyze_timestamps, probe_video
 from video_timestamp_audit.report import html_report, terminal
@@ -214,6 +215,158 @@ class FileTests(unittest.TestCase):
         self.assertEqual(res["cadence"], "CFR")
         self.assertEqual(res["gaps"], [])
         self.assertGreater(res["decode_reorders_bframes"], 0)
+
+    def test_non_finite_pts_and_dts_treated_as_missing(self):
+        packets = [
+            {"pts_time": "nan", "dts_time": "0.000"},
+            {"pts_time": "inf", "dts_time": "0.040"},
+            {"pts_time": "-inf", "dts_time": "nan"},
+            {"pts_time": "0.080"},
+        ]
+        result = analyze_timestamps(packets, {}, None, source="nonfinite.mp4")
+        self.assertEqual(result["missing_pts"], 3)
+        self.assertEqual(result["packet_count"], 3)
+        self.assertIn("Used dts_time for 2, skipped 1", result["findings"][0]["detail"])
+
+    def test_leading_dash_cfr_output_prefixed_with_dot_slash(self):
+        packets = [{"pts_time": str(i / 25)} for i in range(60) if i != 30]
+        result = analyze_timestamps(packets, {"r_frame_rate": "25/1"}, None, source="-weird.mp4")
+        self.assertIn("'./-weird_cfr.mp4'", result["suggested_cfr_command"])
+
+    def test_terminal_next_steps_and_has_audio_distinction(self):
+        clean_silent = analyze_timestamps(
+            [{"pts_time": f"{i / 30:.6f}"} for i in range(30)],
+            {"r_frame_rate": "30/1", "avg_frame_rate": "30/1"},
+            None,
+            source="silent.mp4",
+        )
+        clean_audio_no_dur = analyze_timestamps(
+            [{"pts_time": f"{i / 30:.6f}"} for i in range(30)],
+            {"r_frame_rate": "30/1", "avg_frame_rate": "30/1"},
+            {},
+            source="nodur.mp4",
+        )
+        term_clean = terminal([clean_silent, clean_audio_no_dur])
+        self.assertIn("NEXT STEPS", term_clean)
+        self.assertIn("Safe to edit directly", term_clean)
+        self.assertIn("No audio stream detected.", term_clean)
+        self.assertIn("Audio stream present; container start_time/duration unavailable.", term_clean)
+        self.assertNotIn("-fps_mode", term_clean)
+
+        html_clean = html_report([clean_silent, clean_audio_no_dur])
+        self.assertIn("No audio stream detected.", html_clean)
+        self.assertIn("Audio stream present; container start_time/duration unavailable.", html_clean)
+        self.assertIn("overflow-x:auto", html_clean)
+        self.assertIn("@media(max-width:640px)", html_clean)
+        self.assertIn("@media print", html_clean)
+
+        vfr = analyze_timestamps(
+            [{"pts_time": t} for t in ("0", ".03", ".07", ".10", ".25")],
+            {"r_frame_rate": "30/1"},
+            None,
+            source="obs.mp4",
+        )
+        term_vfr = terminal([vfr])
+        self.assertIn("NEXT STEPS", term_vfr)
+        self.assertIn("Premiere Pro / DaVinci Resolve", term_vfr)
+        self.assertIn(vfr["suggested_cfr_command"], term_vfr)
+        self.assertEqual(term_vfr.count(vfr["suggested_cfr_command"]), 1)
+
+    def test_version_and_help_examples(self):
+        for flag in ("-V", "--version"):
+            out = io.StringIO()
+            with redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+                main([flag])
+            self.assertEqual(ctx.exception.code, 0)
+            self.assertEqual(out.getvalue().strip(), f"video-timestamp-audit {__version__}")
+
+        for argv in (["--help"], ["scan", "--help"]):
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                main(argv)
+            self.assertEqual(ctx.exception.code, 0)
+            help_text = out.getvalue()
+            self.assertIn("Examples:", help_text)
+            self.assertIn("screen recording.mp4", help_text)
+            self.assertIn("--report timeline.html", help_text)
+            self.assertIn("--json", help_text)
+
+    @patch("video_timestamp_audit.probe.shutil.which", return_value=None)
+    def test_missing_ffprobe_gives_install_guidance_without_breaking_json(self, which):
+        clip = self.folder / "clip.mp4"
+        clip.touch()
+        err = io.StringIO()
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = main(["scan", str(clip)])
+        self.assertEqual(status, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("winget install Gyan.FFmpeg", err.getvalue())
+        self.assertIn("brew install ffmpeg", err.getvalue())
+        self.assertIn("apt install ffmpeg", err.getvalue())
+
+        status, payload = self.scan(clip)
+        self.assertEqual(status, 2)
+        self.assertIn("winget install Gyan.FFmpeg", payload["error"])
+
+    def test_missing_target_and_empty_folder_and_appledouble_skip(self):
+        missing = self.folder / "does-not-exist.mp4"
+        status, payload = self.scan(missing)
+        self.assertEqual(status, 2)
+        self.assertIn("Target not found", payload["error"])
+
+        appledouble = self.folder / "._clip.mp4"
+        appledouble.touch()
+        status, payload = self.scan(self.folder)
+        self.assertEqual(status, 2)
+        self.assertIn("No video files found", payload["error"])
+
+        real = self.folder / "clip.mp4"
+        real.touch()
+        streams = {"streams": [{"codec_type": "video", "index": 0, "r_frame_rate": "30/1"}]}
+        packets = {"packets": [{"pts_time": f"{i / 30:.6f}"} for i in range(10)]}
+        with patch("video_timestamp_audit.probe.shutil.which", return_value="ffprobe"), \
+             patch("video_timestamp_audit.probe.subprocess.run", side_effect=[
+                 subprocess.CompletedProcess([], 0, json.dumps(streams)),
+                 subprocess.CompletedProcess([], 0, json.dumps(packets)),
+             ]) as run:
+            status, results = self.scan(self.folder)
+        self.assertEqual(status, 0)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["source"], str(real.resolve()))
+        self.assertEqual(run.call_count, 2)
+
+    @patch("video_timestamp_audit.probe.shutil.which", return_value="ffprobe")
+    @patch("video_timestamp_audit.probe.subprocess.run")
+    def test_ffprobe_timeout_bad_json_and_unreadable_stream(self, run, which):
+        clip = self.folder / "broken.mp4"
+        clip.touch()
+
+        run.side_effect = subprocess.TimeoutExpired(cmd="ffprobe", timeout=60)
+        with self.assertRaisesRegex(ValueError, "timed out"):
+            probe_video(clip)
+
+        run.side_effect = [subprocess.CompletedProcess([], 0, "{not json")]
+        with self.assertRaisesRegex(ValueError, "unreadable JSON"):
+            probe_video(clip)
+
+        run.side_effect = [subprocess.CompletedProcess([], 1, "", "Invalid data found")]
+        with self.assertRaisesRegex(ValueError, "Cannot read media metadata"):
+            probe_video(clip)
+
+        run.side_effect = [subprocess.CompletedProcess([], 0, json.dumps({"streams": [{"codec_type": "audio"}]}))]
+        with self.assertRaisesRegex(ValueError, "No readable video stream"):
+            probe_video(clip)
+
+    def test_directory_output_path_rejected_before_force_hint(self):
+        clip = self.folder / "clip.mp4"
+        clip.touch()
+        out_dir = self.folder / "existing-dir"
+        out_dir.mkdir()
+        status, payload = self.scan(clip, "--report", out_dir)
+        self.assertEqual(status, 2)
+        self.assertIn("not a file", payload["error"])
 
 
 if __name__ == "__main__":
