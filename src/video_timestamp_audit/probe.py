@@ -2,14 +2,36 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from fractions import Fraction
 import json
+import os
 from pathlib import Path
+import shlex
 import shutil
 import statistics
 import subprocess
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".ts", ".mts"}
+FrameSink = Callable[[str, int, float, float | None, bool], None]
+CFR_SHELL = "PowerShell" if os.name == "nt" else "POSIX shell"
+CFR_NOTE = f"Copy into {CFR_SHELL}. For FFmpeg <5.1, replace -fps_mode cfr with -vsync cfr."
+
+
+def _quote_path(path: str) -> str:
+    if os.name != "nt":
+        return shlex.quote(path)
+    # PowerShell also recognizes typographic single quotes as delimiters.
+    return "'" + "".join(c * 2 if c in "'\u2018\u2019\u201a\u201b" else c for c in path) + "'"
+
+
+def _cfr_command(source: str, fps: float) -> str:
+    path = Path(source)
+    output = path.with_name(path.stem + "_cfr.mp4")
+    return (
+        f"ffmpeg -i {_quote_path(source)} -fps_mode cfr -r {max(1, round(fps))} "
+        f"-c:v libx264 -crf 18 -c:a copy {_quote_path(str(output))}"
+    )
 
 
 def parse_rate(raw: str | None) -> float | None:
@@ -29,6 +51,7 @@ def analyze_timestamps(
     *,
     source: str,
     gap_factor: float = 1.75,
+    on_frame: FrameSink | None = None,
 ) -> dict:
     """Analyze packet timestamps in presentation order (B-frame reordering safe)."""
     pts_values: list[float] = []
@@ -90,15 +113,19 @@ def analyze_timestamps(
 
     gap_threshold_ms = median_ms * gap_factor if median_ms > 0 else 0.0
     gaps: list[dict] = []
-    if gap_threshold_ms > 0:
-        for i, d_ms in enumerate(deltas_ms):
-            if d_ms > gap_threshold_ms:
-                gaps.append({
-                    "frame_index": i + 1,
-                    "pts_s": round(pts_sorted[i], 4),
-                    "gap_ms": round(d_ms, 2),
-                    "ratio": round(d_ms / median_ms, 2),
-                })
+    if on_frame is not None and pts_sorted:
+        on_frame(source, 0, pts_sorted[0], None, False)
+    for i, d_ms in enumerate(deltas_ms, start=1):
+        spike = gap_threshold_ms > 0 and d_ms > gap_threshold_ms
+        if on_frame is not None:
+            on_frame(source, i, pts_sorted[i], d_ms, spike)
+        if spike:
+            gaps.append({
+                "frame_index": i,
+                "pts_s": round(pts_sorted[i - 1], 4),
+                "gap_ms": round(d_ms, 2),
+                "ratio": round(d_ms / median_ms, 2),
+            })
 
     def _flt(d: dict | None, key: str) -> float | None:
         if not d or d.get(key) in (None, "N/A", ""):
@@ -122,7 +149,10 @@ def analyze_timestamps(
 
     findings: list[dict] = []
     if missing_pts:
-        findings.append({"level": "WARN", "code": "missing_pts", "detail": f"{missing_pts} packet(s) missing pts_time (fell back to dts_time)."})
+        skipped = len(raw_packets) - len(pts_values)
+        detail = (f"{missing_pts} packet(s) missing pts_time. Used dts_time for "
+                  f"{missing_pts - skipped}, skipped {skipped} without usable timestamps.")
+        findings.append({"level": "WARN", "code": "missing_pts", "detail": detail})
     if duplicate_pts:
         findings.append({"level": "WARN", "code": "duplicate_pts", "detail": f"{len(duplicate_pts)} duplicate/non-increasing presentation timestamp(s)."})
     if cadence != "CFR":
@@ -144,8 +174,14 @@ def analyze_timestamps(
                 "spike": max(chunk) > gap_threshold_ms if gap_threshold_ms > 0 else False,
             })
 
+    command = None
+    if cadence != "CFR" or gaps:
+        command = _cfr_command(source, r_fps or 1000.0 / median_ms)
+
     return {
         "source": source,
+        "suggested_cfr_command": command,
+        "suggested_cfr_note": CFR_NOTE if command else None,
         "packet_count": len(pts_values),
         "decode_reorders_bframes": decode_reorders,
         "missing_pts": missing_pts,
@@ -172,7 +208,7 @@ def analyze_timestamps(
     }
 
 
-def probe_video(path: Path, *, gap_factor: float = 1.75) -> dict:
+def probe_video(path: Path, *, gap_factor: float = 1.75, on_frame: FrameSink | None = None) -> dict:
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         raise ValueError("ffprobe not found on PATH. Install FFmpeg to inspect media files.")
@@ -216,4 +252,4 @@ def probe_video(path: Path, *, gap_factor: float = 1.75) -> dict:
     if pkts_raw.returncode != 0:
         raise ValueError(f"ffprobe packet scan failed on {path.name}: {pkts_raw.stderr.strip()[-500:]}")
     packets = json.loads(pkts_raw.stdout).get("packets", [])
-    return analyze_timestamps(packets, video, audio, source=str(path), gap_factor=gap_factor)
+    return analyze_timestamps(packets, video, audio, source=str(path), gap_factor=gap_factor, on_frame=on_frame)

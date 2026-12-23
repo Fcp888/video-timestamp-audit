@@ -19,6 +19,8 @@ def terminal(results: list[dict]) -> str:
             lines.append(f"  A/V    : start={av['start_delta_ms']:+.1f} ms · duration={av['duration_delta_ms']:+.1f} ms ({av['note']})")
         for f in r["findings"]:
             lines.append(f"  [{f['level']}] {f['code']}: {f['detail']}")
+        if r.get("suggested_cfr_command"):
+            lines.append(f"  Suggested CFR conversion · {r['suggested_cfr_note']}\n{r['suggested_cfr_command']}")
         if not r["findings"]:
             lines.append("  [PASS] Uniform presentation timestamps; no interval spikes or track mismatch.")
     return "\n\n".join(lines)
@@ -77,7 +79,7 @@ def html_report(results: list[dict]) -> str:
             for g in r["gaps"][:30]
         )
         gaps_html = (
-            '<table><thead><tr><th>Frame</th><th>Timestamp</th><th>Interval</th><th>vs median</th></tr></thead>'
+            '<table><thead><tr><th>Frame</th><th>Gap start</th><th>Interval</th><th>vs median</th></tr></thead>'
             f'<tbody>{gap_rows}</tbody></table>'
             if gap_rows
             else '<p class="ok-line">No interval spikes above threshold.</p>'
@@ -88,13 +90,20 @@ def html_report(results: list[dict]) -> str:
             if r["av_offset"]
             else '<p class="muted">No audio stream detected.</p>'
         )
+        suggestion = ""
+        if r.get("suggested_cfr_command"):
+            suggestion = (
+                '<h3>Suggested CFR conversion</h3>'
+                f'<pre><code>{e(r["suggested_cfr_command"])}</code></pre>'
+                f'<div class="muted">{e(r["suggested_cfr_note"])}</div>'
+            )
         cards.append(
             f'<section class="card">'
             f'<div class="head"><h2><code>{e(r["source"])}</code></h2><span class="badge {badge_cls}">{e(r["cadence"])}</span></div>'
             f'<p class="muted">{e(r["codec"])} · {r["width"]}×{r["height"]} · declared {e(r["r_frame_rate"])} · '
             f'median {r["median_fps"]} fps ({r["median_interval_ms"]:.2f} ms) · max {r["max_interval_ms"]:.2f} ms · '
             f'B-frame decode reorders ignored: {r["decode_reorders_bframes"]}</p>'
-            f'{_svg_chart(r)}{av_html}{gaps_html}'
+            f'{_svg_chart(r)}{av_html}{gaps_html}{suggestion}'
             f'</section>'
         )
     return f"""<!doctype html>
@@ -115,6 +124,8 @@ h1{{margin:6px 0 4px;font-size:26px}}
 .card{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin-top:16px}}
 .head{{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}}
 h2{{margin:0;font-size:16px;overflow-wrap:anywhere}}
+h3{{margin:18px 0 6px;font-size:14px}}
+pre{{margin:0 0 6px;padding:12px;background:#0f1727;color:#81e6d9;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}}
 .badge{{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700}}
 .badge.ok{{background:rgba(104,211,145,.16);color:#9ae6b4}}
 .badge.warn{{background:rgba(246,173,85,.18);color:#fbd38d}}
