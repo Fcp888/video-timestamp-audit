@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "video-timestamp-audit"
+version = "0.1.0"
+description = "FFprobe presentation-order timestamp, VFR, gap-spike, and A/V track offset auditor with offline SVG timeline"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Fcp888"}]
+keywords = ["ffprobe", "ffmpeg", "vfr", "cfr", "timestamps", "video-editing", "qa", "cli"]
+
+[project.scripts]
+video-timestamp-audit = "video_timestamp_audit.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
