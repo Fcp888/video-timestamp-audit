@@ -79,8 +79,8 @@ def html_report(results: list[dict]) -> str:
             for g in r["gaps"][:30]
         )
         gaps_html = (
-            '<table><thead><tr><th>Frame</th><th>Gap start</th><th>Interval</th><th>vs median</th></tr></thead>'
-            f'<tbody>{gap_rows}</tbody></table>'
+            '<div class="scroll"><table><thead><tr><th>Frame</th><th>Gap start</th><th>Interval</th><th>vs median</th></tr></thead>'
+            f'<tbody>{gap_rows}</tbody></table></div>'
             if gap_rows
             else '<p class="ok-line">No interval spikes above threshold.</p>'
         )
@@ -88,7 +88,11 @@ def html_report(results: list[dict]) -> str:
             f'<p class="muted">A/V offset: start {r["av_offset"]["start_delta_ms"]:+.1f} ms · '
             f'duration {r["av_offset"]["duration_delta_ms"]:+.1f} ms — {e(r["av_offset"]["note"])}</p>'
             if r["av_offset"]
-            else '<p class="muted">No audio stream detected.</p>'
+            else (
+                '<p class="muted">Audio stream present; container start_time/duration unavailable.</p>'
+                if r.get("has_audio")
+                else '<p class="muted">No audio stream detected.</p>'
+            )
         )
         suggestion = ""
         if r.get("suggested_cfr_command"):
@@ -134,6 +138,9 @@ table{{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}}
 th,td{{text-align:left;padding:7px 10px;border-top:1px solid var(--line)}}
 th{{color:var(--muted);border-top:none}}
 .ok-line{{color:#9ae6b4;font-size:13px}}
+.scroll{{overflow-x:auto}}
+@media(max-width:640px){{body{{padding:16px 14px}}}}
+@media print{{body{{background:#fff;color:#111;padding:12px}}.card{{background:#fff;border-color:#ccc}}pre{{background:#f4f6f8;color:#111}}svg{{background:#fff;border-color:#ccc}}}}
 </style>
 </head>
 <body>

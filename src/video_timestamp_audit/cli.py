@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 from pathlib import Path
 import shutil
 import sys
@@ -65,13 +66,16 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     try:
-        if args.gap_factor <= 1.0:
-            raise ValueError("--gap-factor must be > 1.0")
+        if not math.isfinite(args.gap_factor) or args.gap_factor <= 1.0:
+            raise ValueError("--gap-factor must be a finite number > 1.0")
         target = args.target
         if target.is_file():
             files = [target]
         elif target.is_dir():
-            files = sorted(p for p in target.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS)
+            files = sorted(
+                p for p in target.iterdir()
+                if p.is_file() and not p.name.startswith("._") and p.suffix.lower() in VIDEO_EXTENSIONS
+            )
         else:
             raise ValueError(f"target not found: {target}")
         if not files:
@@ -94,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if any(r["findings"] for r in results) else 0
     except (ValueError, OSError) as exc:
         if getattr(args, "json", False):
-            print(json.dumps({"error": str(exc)}))
+            print(json.dumps({"error": str(exc)}, ensure_ascii=False))
         else:
             print(f"error: {exc}", file=sys.stderr)
         return 2

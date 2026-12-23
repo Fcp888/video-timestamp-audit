@@ -28,9 +28,12 @@ def _quote_path(path: str) -> str:
 def _cfr_command(source: str, fps: float) -> str:
     path = Path(source)
     output = path.with_name(path.stem + "_cfr.mp4")
+    out_str = str(output)
+    if out_str.startswith("-"):
+        out_str = "./" + out_str
     return (
         f"ffmpeg -i {_quote_path(source)} -fps_mode cfr -r {max(1, round(fps))} "
-        f"-c:v libx264 -crf 18 -c:a copy {_quote_path(str(output))}"
+        f"-c:v libx264 -crf 18 -c:a copy {_quote_path(out_str)}"
     )
 
 
@@ -202,6 +205,7 @@ def analyze_timestamps(
         "cadence": cadence,
         "gap_threshold_ms": round(gap_threshold_ms, 2),
         "gaps": gaps[:100],
+        "has_audio": audio_stream is not None,
         "av_offset": av_offset,
         "findings": findings,
         "plot_points": plot_points,
@@ -216,13 +220,16 @@ def probe_video(path: Path, *, gap_factor: float = 1.75, on_frame: FrameSink | N
     if not path.is_file():
         raise ValueError(f"file not found: {path}")
 
-    streams_raw = subprocess.run(
-        [ffprobe, "-v", "error", "-of", "json", "-show_streams", str(path)],
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-    )
+    try:
+        streams_raw = subprocess.run(
+            [ffprobe, "-v", "error", "-of", "json", "-show_streams", str(path)],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"ffprobe timed out on {path.name}") from exc
     if streams_raw.returncode != 0:
         raise ValueError(f"ffprobe failed on {path.name}: {streams_raw.stderr.strip()[-500:]}")
     streams = json.loads(streams_raw.stdout).get("streams", [])
@@ -231,24 +238,27 @@ def probe_video(path: Path, *, gap_factor: float = 1.75, on_frame: FrameSink | N
         raise ValueError(f"no video stream found in {path.name}")
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
 
-    pkts_raw = subprocess.run(
-        [
-            ffprobe,
-            "-v",
-            "error",
-            "-select_streams",
-            f"{video['index']}",
-            "-show_entries",
-            "packet=pts_time,dts_time",
-            "-of",
-            "json",
-            str(path),
-        ],
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-    )
+    try:
+        pkts_raw = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                f"{video['index']}",
+                "-show_entries",
+                "packet=pts_time,dts_time",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"ffprobe packet scan timed out on {path.name}") from exc
     if pkts_raw.returncode != 0:
         raise ValueError(f"ffprobe packet scan failed on {path.name}: {pkts_raw.stderr.strip()[-500:]}")
     packets = json.loads(pkts_raw.stdout).get("packets", [])
