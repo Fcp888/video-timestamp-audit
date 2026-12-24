@@ -231,7 +231,8 @@ class FileTests(unittest.TestCase):
     def test_leading_dash_cfr_output_prefixed_with_dot_slash(self):
         packets = [{"pts_time": str(i / 25)} for i in range(60) if i != 30]
         result = analyze_timestamps(packets, {"r_frame_rate": "25/1"}, None, source="-weird.mp4")
-        self.assertIn("'./-weird_cfr.mp4'", result["suggested_cfr_command"])
+        expected = "'./-weird_cfr.mp4'" if os.name == "nt" else "./-weird_cfr.mp4"
+        self.assertTrue(result["suggested_cfr_command"].endswith(f" {expected}"))
 
     def test_terminal_next_steps_and_has_audio_distinction(self):
         clean_silent = analyze_timestamps(
