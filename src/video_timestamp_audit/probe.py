@@ -72,8 +72,10 @@ def probe_video(path: Path, *, gap_factor: float = 1.75, on_frame: FrameSink | N
     if not ffprobe:
         raise ValueError(FFPROBE_INSTALL_HINT)
     path = Path(path).resolve()
-    if not path.is_file():
+    if not path.exists():
         raise ValueError(f"File not found: {path} (check the path and wrap spaces in quotes).")
+    if not path.is_file():
+        raise ValueError(f"Not a file: {path} (expected a video file path, not a directory or special file).")
 
     streams = _run_ffprobe_json(
         ffprobe,
